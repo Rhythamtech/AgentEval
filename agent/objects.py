@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 
 class Answer(BaseModel):
@@ -17,4 +17,13 @@ class PurchaseItem(BaseModel):
             "Optional purchase date in YYYY-MM-DD format, used to disambiguate "
             "when the same product was purchased more than once."
         ),
+    )
+
+
+class RefundCalculationArgs(BaseModel):
+    user_id: str
+    requested_items: list[PurchaseItem] = Field(
+        min_length=1,
+        validation_alias=AliasChoices("requested_items", "items"),
+        description="The requested purchases, in the order the customer named them.",
     )

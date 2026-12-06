@@ -9,7 +9,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from agent.models import model
 from agent.objects import Answer
-from agent.prompts import build_agent_system_prompt
+from agent.prompts import agent_system_prompt
+from agent.refund_policy import RefundPolicyMiddleware
 from agent.tools import (
     calculate_right_refund,
     get_today_date,
@@ -23,20 +24,20 @@ logger = logging.getLogger(__name__)
 
 MAX_TURNS = 20
 
-
 agent_tools = [
-    calculate_right_refund,
-    get_today_date,
-    issue_refund_ticket,
     get_user_purchase_history,
+    get_today_date,
+    calculate_right_refund,
+    issue_refund_ticket,
 ]
 
 agent = create_agent(
     model=model,
     tools=agent_tools,
-    system_prompt=build_agent_system_prompt(agent_tools),
+    system_prompt=agent_system_prompt,
     response_format=Answer,
     checkpointer=InMemorySaver(),
+    middleware=[RefundPolicyMiddleware()],
 )
 
 

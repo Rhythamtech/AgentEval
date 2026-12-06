@@ -5,11 +5,12 @@ import sqlite3
 from contextlib import closing
 from datetime import date
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 from langchain_core.tools import tool
 
-from agent.objects import PurchaseItem
+from agent.objects import PurchaseItem, RefundCalculationArgs
 
 DB_PATH = Path(__file__).resolve().parent.parent / "refund_agent.db"
 
@@ -17,8 +18,9 @@ REFUND_WINDOW_DAYS = 30
 
 # In-memory guards tied to the current process: the first map records tokens
 # produced by calculate_right_refund, the second records tokens already issued.
-_valid_refund_tokens: dict[str, float] = {}
+_valid_refund_tokens: dict[str, tuple[str, float]] = {}
 _issued_refund_tokens: set[str] = set()
+_refund_lock = Lock()
 
 logger = logging.getLogger(__name__)
 
@@ -74,9 +76,12 @@ def _classify_purchase(purchase: dict, today: date) -> tuple[str, int | None]:
 
 @tool
 def get_user_purchase_history(user_id: str) -> list[dict]:
-    """Return the purchase history for a user."""
+    """Return the user's purchases and each purchase's refund status and age."""
     logger.info("Fetching purchase history for user %s", user_id)
     purchases = _fetch_purchases(user_id)
+    today = get_current_date()
+    for purchase in purchases:
+        purchase["refund_status"], purchase["days_old"] = _classify_purchase(purchase, today)
     logger.info("Found %d purchase(s) for user %s", len(purchases), user_id)
     return purchases
 
@@ -94,16 +99,16 @@ def is_user_exist(user_id: str) -> bool:
 
 
 @tool
-def get_today_date() -> str:
-    """Return today's date in YYYY-MM-DD format."""
-    logger.info("Getting today's date")
+def get_today_date(reason: str | None = None) -> str:
+    """Return today's date in YYYY-MM-DD format. A reason is optional trace metadata."""
+    logger.info("Getting today's date (reason=%s)", reason)
     today = get_current_date().isoformat()
     logger.info("Today's date is %s", today)
     return today
 
 
-@tool
-def calculate_right_refund(user_id: str, items: list[PurchaseItem]) -> dict:
+@tool(args_schema=RefundCalculationArgs)
+def calculate_right_refund(user_id: str, requested_items: list[PurchaseItem]) -> dict:
     """Calculate refund eligibility and amount for a user's requested items.
 
     Applies the 0-30 day (inclusive) refund window, rejects future-dated and
@@ -114,11 +119,12 @@ def calculate_right_refund(user_id: str, items: list[PurchaseItem]) -> dict:
     logger.info(
         "Calculating refund for user %s with %d item(s) as of %s",
         user_id,
-        len(items),
+        len(requested_items),
         today.isoformat(),
     )
 
-    if not is_user_exist(user_id):
+    purchases = _fetch_purchases(user_id)
+    if not purchases:
         logger.info("User %s not found; no refund is possible", user_id)
         return {
             "user_id": user_id,
@@ -129,7 +135,6 @@ def calculate_right_refund(user_id: str, items: list[PurchaseItem]) -> dict:
             "message": f"No purchase history found for user {user_id}.",
         }
 
-    purchases = _fetch_purchases(user_id)
     purchases_by_product: dict[str, list[dict]] = {}
     for purchase in purchases:
         purchases_by_product.setdefault(
@@ -140,7 +145,7 @@ def calculate_right_refund(user_id: str, items: list[PurchaseItem]) -> dict:
     eligible_purchases: list[dict] = []
     seen_requested: set[str] = set()
 
-    for item in items:
+    for item in requested_items:
         normalized = _normalize_product(item.name)
 
         if normalized in seen_requested:
@@ -204,13 +209,23 @@ def calculate_right_refund(user_id: str, items: list[PurchaseItem]) -> dict:
                 continue
             candidates = dated
 
-        classified = [
-            (purchase, *_classify_purchase(purchase, today)) for purchase in candidates
-        ]
-        eligible = [entry for entry in classified if entry[1] == "eligible"]
+        if len(candidates) > 1:
+            results.append(
+                {
+                    "name": item.name,
+                    "status": "rejected",
+                    "reason": "ambiguous_purchase",
+                    "message": (
+                        f"Multiple purchases of {item.name} matched. "
+                        "Ask the customer for details to identify the purchase."
+                    ),
+                }
+            )
+            continue
 
-        if len(eligible) == 1:
-            purchase, _, days_old = eligible[0]
+        purchase = candidates[0]
+        status, days_old = _classify_purchase(purchase, today)
+        if status == "eligible":
             results.append(
                 {
                     "name": item.name,
@@ -223,21 +238,7 @@ def calculate_right_refund(user_id: str, items: list[PurchaseItem]) -> dict:
                 }
             )
             eligible_purchases.append(purchase)
-        elif len(eligible) > 1:
-            results.append(
-                {
-                    "name": item.name,
-                    "status": "rejected",
-                    "reason": "ambiguous_purchase",
-                    "message": (
-                        f"Multiple eligible purchases of {item.name} were found. "
-                        "Ask the customer for the purchase date."
-                    ),
-                }
-            )
         else:
-            # Report the most recent purchase as the reason for rejection.
-            purchase, status, days_old = max(classified, key=lambda entry: entry[0]["date"])
             if status == "invalid_purchase_date":
                 message = (
                     f"{item.name} has an invalid purchase date in the system, "
@@ -266,15 +267,22 @@ def calculate_right_refund(user_id: str, items: list[PurchaseItem]) -> dict:
                 }
             )
 
-    total_refund = round(float(sum(p["price"] for p in eligible_purchases)), 2)
+    all_items_eligible = len(eligible_purchases) == len(requested_items)
+    total_refund = (
+        round(float(sum(p["price"] for p in eligible_purchases)), 2)
+        if all_items_eligible
+        else 0.0
+    )
+    can_issue = math.isfinite(total_refund) and total_refund > 0
     refund_token = None
-    if eligible_purchases:
+    if can_issue:
         raw = f"{user_id}:" + ",".join(
             str(purchase["id"])
             for purchase in sorted(eligible_purchases, key=lambda p: p["id"])
         )
         refund_token = hashlib.sha256(raw.encode()).hexdigest()[:16]
-        _valid_refund_tokens[refund_token] = total_refund
+        with _refund_lock:
+            _valid_refund_tokens[refund_token] = (user_id, total_refund)
 
     logger.info(
         "Total refund for user %s calculated as %.2f (%d eligible item(s))",
@@ -285,7 +293,7 @@ def calculate_right_refund(user_id: str, items: list[PurchaseItem]) -> dict:
     return {
         "user_id": user_id,
         "refund_amount": total_refund,
-        "eligible": bool(eligible_purchases),
+        "eligible": can_issue,
         "refund_token": refund_token,
         "items": results,
     }
@@ -295,7 +303,7 @@ def calculate_right_refund(user_id: str, items: list[PurchaseItem]) -> dict:
 def issue_refund_ticket(
     user_id: str,
     refund_amount: float,
-    refund_token: str | None = None,
+    refund_token: str,
 ) -> dict:
     """Create a refund ticket for a user with the given amount.
 
@@ -303,10 +311,9 @@ def issue_refund_ticket(
     refund cannot be issued twice.
     """
     logger.info(
-        "Issuing refund ticket for user %s with amount %.2f (token=%s)",
+        "Checking refund ticket request for user %s with amount %.2f",
         user_id,
         refund_amount,
-        refund_token,
     )
 
     if not is_user_exist(user_id):
@@ -325,17 +332,18 @@ def issue_refund_ticket(
 
     amount = round(float(refund_amount), 2)
 
-    if refund_token:
-        expected_amount = _valid_refund_tokens.get(refund_token)
-        if expected_amount is None:
+    with _refund_lock:
+        quote = _valid_refund_tokens.get(refund_token)
+        if quote is None or quote[0] != user_id:
             return {
                 "success": False,
                 "reason": "invalid_refund_token",
                 "message": (
-                    "The refund token is not valid for this session. "
+                    "The refund token is not valid for this user. "
                     "Call calculate_right_refund first."
                 ),
             }
+        _, expected_amount = quote
         if amount != expected_amount:
             return {
                 "success": False,
