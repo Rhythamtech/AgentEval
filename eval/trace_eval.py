@@ -19,7 +19,7 @@ from deepeval.metrics import (
 )
 
 from eval.constant import EVAL_MODEL, TASK_COMPLETION_DESCRIPTION
-from eval.dataset import EVALUATION_DATE, dataset
+from eval.dataset import dataset
 
 metrics = [
     PlanAdherenceMetric(
@@ -47,11 +47,6 @@ metrics = [
 
 
 async def main() -> None:
-    # Freeze the agent's notion of "today" so the 30-day window is stable.
-    import agent.tools as tools_module
-
-    tools_module.get_current_date = lambda: EVALUATION_DATE
-
     for golden in dataset.evals_iterator(
         metrics=metrics,
         async_config=AsyncConfig(run_async=True),

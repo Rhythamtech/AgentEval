@@ -19,5 +19,4 @@ model = ChatOpenAI(
     api_key=SecretStr(api_key),
     base_url=os.getenv("OPENAI_BASE_URL"),
     model=model,
-    temperature=0
 )
